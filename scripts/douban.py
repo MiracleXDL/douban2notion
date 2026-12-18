@@ -13,6 +13,7 @@ import re
 from datetime import datetime
 DOUBAN_API_HOST = os.getenv("DOUBAN_API_HOST", "frodo.douban.com")
 DOUBAN_API_KEY = os.getenv("DOUBAN_API_KEY", "0ac44ae016490db2204ce0a042db2916")
+PAGE_FORBIDDEN_THRESHOLD = 5
 
 from config import (
     movie_properties_type_dict,
@@ -104,6 +105,16 @@ def insert_movie():
     results = []
     for i in movie_status.keys():
         results.extend(fetch_subjects(douban_name, "movie", i))
+    summary = {
+        "total": len(results),
+        "inserted": 0,
+        "updated": 0,
+        "unchanged": 0,
+        "fallback": 0,
+        "skipped": 0,
+    }
+    consecutive_forbidden = 0
+    page_fetch_disabled = False
     for result in results:
         movie = {}
         subject = result.get("subject") or {}
@@ -116,52 +127,97 @@ def insert_movie():
         link = subject.get("url")
         if not link:
             print("跳过一条没有豆瓣链接的电影记录")
+            summary["skipped"] += 1
             continue
-        movie["电影名"] = subject.get("title")
         create_time = result.get("create_time")
         create_time = pendulum.parse(create_time, tz=utils.tz)
         # 时间上传到Notion会丢掉秒的信息，这里直接将秒设置为0
         create_time = create_time.replace(second=0)
+        movie["电影名"] = subject.get("title")
         movie["观影日期"] = create_time.int_timestamp
         movie["豆瓣链接"] = link
-        try:
-            movie.update(parse_movie(link, fallback_subject=subject))
-        except (requests.RequestException, ValueError) as error:
-            print(f"跳过电影 {link}，页面解析失败：{error}")
-            continue
         movie["状态"] = movie_status.get(result.get("status"))
         if result.get("rating"):
             movie["评分"] = rating.get(result.get("rating").get("value"))
         if result.get("comment"):
             movie["短评"] = result.get("comment")
-        if notion_movie_dict.get(movie.get("豆瓣链接")):
-            notion_movive = notion_movie_dict.get(movie.get("豆瓣链接"))
+        existing_movie = notion_movie_dict.get(movie.get("豆瓣链接"))
+        if existing_movie:
             if (
-                notion_movive.get("观影日期") != movie.get("观影日期")
-                or notion_movive.get("短评") != movie.get("短评")
-                or notion_movive.get("状态") != movie.get("状态")
-                or notion_movive.get("评分") != movie.get("评分")
+                existing_movie.get("观影日期") != movie.get("观影日期")
+                or existing_movie.get("短评") != movie.get("短评")
+                or existing_movie.get("状态") != movie.get("状态")
+                or existing_movie.get("评分") != movie.get("评分")
             ):
                 properties = utils.get_properties(movie, movie_properties_type_dict)
                 notion_helper.get_date_relation(properties, create_time)
                 notion_helper.update_page(
-                    page_id=notion_movive.get("page_id"), properties=properties
+                    page_id=existing_movie.get("page_id"), properties=properties
                 )
+                summary["updated"] += 1
+            else:
+                summary["unchanged"] += 1
+            continue
 
+        if page_fetch_disabled:
+            movie.update(_fallback_movie_info(subject))
+            summary["fallback"] += 1
         else:
-            print(f"插入{movie.get('电影名')}")
-            movie["类型"] = subject.get("type")
-            properties = utils.get_properties(movie, movie_properties_type_dict)
-            notion_helper.get_date_relation(properties, create_time)
-            parent = {
-                "database_id": notion_helper.movie_database_id,
-                "type": "database_id",
-            }
-            notion_helper.create_page(
-                parent=parent,
-                properties=properties,
-                icon=get_icon(movie.get("海报") or TAG_ICON_URL),
-            )
+            try:
+                movie.update(parse_movie(link, fallback_subject=subject))
+                consecutive_forbidden = 0
+            except (requests.RequestException, ValueError) as error:
+                if _is_forbidden_error(error):
+                    consecutive_forbidden += 1
+                    if consecutive_forbidden >= PAGE_FORBIDDEN_THRESHOLD:
+                        page_fetch_disabled = True
+                        print("豆瓣页面连续返回 403，后续新电影改用豆瓣 API 元数据")
+                else:
+                    consecutive_forbidden = 0
+                print(f"电影页面解析失败，改用豆瓣 API 元数据：{error}")
+                movie.update(_fallback_movie_info(subject))
+                summary["fallback"] += 1
+            else:
+                if not (movie.get("分类") or movie.get("演员") or movie.get("导演")):
+                    fallback_info = _fallback_movie_info(subject)
+                    used_fallback = False
+                    for key, value in fallback_info.items():
+                        if not movie.get(key):
+                            movie[key] = value
+                            if value:
+                                used_fallback = True
+                    if used_fallback:
+                        summary["fallback"] += 1
+
+        if not movie.get("电影名"):
+            print("跳过一条没有电影名的记录")
+            summary["skipped"] += 1
+            continue
+
+        print(f"插入{movie.get('电影名')}")
+        movie["类型"] = subject.get("type")
+        properties = utils.get_properties(movie, movie_properties_type_dict)
+        notion_helper.get_date_relation(properties, create_time)
+        parent = {
+            "database_id": notion_helper.movie_database_id,
+            "type": "database_id",
+        }
+        notion_helper.create_page(
+            parent=parent,
+            properties=properties,
+            icon=get_icon(movie.get("海报") or TAG_ICON_URL),
+        )
+        summary["inserted"] += 1
+
+    print(
+        "同步汇总："
+        f"共 {summary['total']} 条，"
+        f"新增 {summary['inserted']} 条，"
+        f"更新 {summary['updated']} 条，"
+        f"无变化 {summary['unchanged']} 条，"
+        f"API 回退 {summary['fallback']} 条，"
+        f"跳过 {summary['skipped']} 条"
+    )
 
 
 def insert_book():
@@ -399,6 +455,79 @@ def _extract_count(value):
     return int(match.group()) if match else None
 
 
+def _is_forbidden_error(error):
+    response = getattr(error, "response", None)
+    return getattr(response, "status_code", None) == 403
+
+
+def _get_relation_ids(names, database_id, icon):
+    return [
+        notion_helper.get_relation_id(name, database_id, icon)
+        for name in names
+        if name
+    ]
+
+
+def _subject_names(items):
+    if isinstance(items, str):
+        items = [items]
+    names = []
+    for item in items or []:
+        if isinstance(item, dict):
+            name = _clean_text(item.get("name"))
+        else:
+            name = _clean_text(item)
+        if name:
+            names.append(name)
+    return names
+
+
+def _fallback_movie_info(subject):
+    subject = subject or {}
+    pic = subject.get("pic") or {}
+    cover = None
+    for key in ("large", "normal", "small"):
+        cover = _clean_text(pic.get(key))
+        if cover:
+            break
+
+    actors = []
+    subject_actors = subject.get("actors") or []
+    if isinstance(subject_actors, str):
+        subject_actors = [subject_actors]
+    for item in subject_actors:
+        if isinstance(item, dict):
+            name = _clean_text(item.get("name"))
+        else:
+            name = _clean_text(item)
+        if name:
+            actors.extend(part.strip() for part in name.split("/") if part.strip())
+
+    genres = _subject_names(subject.get("genres"))
+    directors = _subject_names(subject.get("directors"))
+    year_match = re.search(r"\d{4}", _clean_text(subject.get("year")) or "")
+    return {
+        "电影名": _clean_text(subject.get("title")),
+        "上映年份": year_match.group() if year_match else None,
+        "制片地区": [],
+        "分类": _get_relation_ids(
+            genres, notion_helper.category_database_id, TAG_ICON_URL
+        ),
+        "语言": [],
+        "又名": "",
+        "上映日期": None,
+        "片长时间": None,
+        "集数": None,
+        "演员": _get_relation_ids(
+            actors[:5], notion_helper.actor_database_id, USER_ICON_URL
+        ),
+        "导演": _get_relation_ids(
+            directors[:5], notion_helper.director_database_id, USER_ICON_URL
+        ),
+        "海报": cover,
+    }
+
+
 def parse_movie(link, fallback_subject=None):
     print(link)
     fallback_subject = fallback_subject or {}
@@ -419,12 +548,9 @@ def parse_movie(link, fallback_subject=None):
         for text in (_clean_text(tag) for tag in info.find_all(property="v:genre"))
         if text
     ] if info else []
-    genre = [
-        notion_helper.get_relation_id(
-            x, notion_helper.category_database_id, TAG_ICON_URL
-        )
-        for x in genre_names
-    ]
+    genre = _get_relation_ids(
+        genre_names, notion_helper.category_database_id, TAG_ICON_URL
+    )
     country = []
     language = []
     subtitle = ""
@@ -478,18 +604,12 @@ def parse_movie(link, fallback_subject=None):
         "上映日期": release_date,
         "片长时间": duration,
         "集数": count,
-        "演员": [
-            notion_helper.get_relation_id(
-                x, notion_helper.actor_database_id, USER_ICON_URL
-            )
-            for x in actors[0:5]
-        ],
-        "导演": [
-            notion_helper.get_relation_id(
-                x, notion_helper.director_database_id, USER_ICON_URL
-            )
-            for x in directors[0:5]
-        ],
+        "演员": _get_relation_ids(
+            actors[0:5], notion_helper.actor_database_id, USER_ICON_URL
+        ),
+        "导演": _get_relation_ids(
+            directors[0:5], notion_helper.director_database_id, USER_ICON_URL
+        ),
         "海报": cover,
     }
     return movie_info

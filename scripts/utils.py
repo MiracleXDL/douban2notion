@@ -292,7 +292,7 @@ def get_property_value(property):
         else:
             return None
     elif type == "date":
-        return str_to_timestamp(content.get("start"))
+        return str_to_timestamp(content.get("start"), content.get("time_zone"))
     else:
         return content
 
@@ -338,10 +338,10 @@ def transform_id(book_id):
 def get_weread_url(book_id):
     return f"https://weread.qq.com/web/reader/{calculate_book_str_id(book_id)}"
 
-def str_to_timestamp(date):
+def str_to_timestamp(date, timezone="Asia/Shanghai"):
     if date == None:
         return 0
-    dt = pendulum.parse(date)
+    dt = pendulum.parse(date, tz=timezone or "Asia/Shanghai")
     # 获取时间戳
     return int(dt.timestamp())
 

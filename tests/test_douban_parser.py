@@ -3,6 +3,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import requests
+
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -11,9 +13,10 @@ import douban
 
 
 class FakeResponse:
-    def __init__(self, content, status_error=None):
+    def __init__(self, content, status_error=None, status_code=200):
         self.content = content.encode("utf-8")
         self.status_error = status_error
+        self.status_code = status_code
 
     def raise_for_status(self):
         if self.status_error:
@@ -114,7 +117,7 @@ class MovieParserTests(unittest.TestCase):
         self.assertEqual(movie["导演"], ["director:导演甲"])
         self.assertEqual(movie["演员"], ["actor:演员甲"])
 
-    def test_insert_movie_skips_one_bad_page_and_continues(self):
+    def test_insert_movie_falls_back_when_page_fetch_fails(self):
         created = []
 
         class BatchNotionHelper(FakeNotionHelper):
@@ -137,6 +140,12 @@ class MovieParserTests(unittest.TestCase):
                     "subject": {
                         "title": "Broken Movie",
                         "url": "https://movie.douban.com/subject/broken/",
+                        "pic": {"large": "https://img.example/broken.jpg"},
+                        "genres": ["剧情"],
+                        "actors": [{"name": "演员甲"}, {"name": "演员乙 / 演员丙"}],
+                        "directors": [{"name": "导演甲"}],
+                        "year": "2025",
+                        "type": "电影",
                     },
                     "create_time": "2026-01-01T12:00:00Z",
                     "status": "mark",
@@ -177,12 +186,233 @@ class MovieParserTests(unittest.TestCase):
             with patch.object(
                 douban,
                 "parse_movie",
-                side_effect=[ValueError("页面缺少电影标题"), good_movie],
+                side_effect=[
+                    requests.HTTPError(
+                        "403 Client Error",
+                        response=FakeResponse("", status_code=403),
+                    ),
+                    good_movie,
+                ],
+            ) as parse_movie:
+                douban.insert_movie()
+
+        self.assertEqual(parse_movie.call_count, 2)
+        self.assertEqual(len(created), 2)
+        broken = created[0]
+        self.assertEqual(
+            broken["电影名"]["title"][0]["text"]["content"], "Broken Movie"
+        )
+        self.assertEqual(broken["上映年份"]["select"]["name"], "2025")
+        self.assertEqual(broken["分类"]["relation"], [{"id": "category:剧情"}])
+        self.assertEqual(
+            broken["演员"]["relation"],
+            [
+                {"id": "actor:演员甲"},
+                {"id": "actor:演员乙"},
+                {"id": "actor:演员丙"},
+            ],
+        )
+        self.assertEqual(
+            broken["导演"]["relation"], [{"id": "director:导演甲"}]
+        )
+        self.assertEqual(
+            broken["海报"]["files"][0]["external"]["url"],
+            "https://img.example/broken.jpg",
+        )
+        self.assertEqual(
+            created[1]["电影名"]["title"][0]["text"]["content"], "Good Movie"
+        )
+
+    def test_insert_movie_does_not_fetch_page_for_existing_movie(self):
+        updated = []
+        existing_link = "https://movie.douban.com/subject/existing/"
+        unchanged_link = "https://movie.douban.com/subject/unchanged/"
+
+        class BatchNotionHelper(FakeNotionHelper):
+            def query_all(self, database_id):
+                return [
+                    {
+                        "id": "page-1",
+                        "properties": {
+                            "豆瓣链接": {"type": "url", "url": existing_link},
+                            "短评": {"type": "rich_text", "rich_text": []},
+                            "状态": {
+                                "type": "status",
+                                "status": {"name": "想看"},
+                            },
+                            "观影日期": {
+                                "type": "date",
+                                "date": {
+                                    "start": "2026-01-01T20:00:00.000",
+                                    "time_zone": "Asia/Shanghai",
+                                },
+                            },
+                            "评分": {"type": "select", "select": None},
+                        },
+                    },
+                    {
+                        "id": "page-2",
+                        "properties": {
+                            "豆瓣链接": {"type": "url", "url": unchanged_link},
+                            "短评": {
+                                "type": "rich_text",
+                                "rich_text": [{"plain_text": "好"}],
+                            },
+                            "状态": {
+                                "type": "status",
+                                "status": {"name": "看过"},
+                            },
+                            "观影日期": {
+                                "type": "date",
+                                "date": {
+                                    "start": "2026-01-01T20:00:00.000",
+                                    "time_zone": "Asia/Shanghai",
+                                },
+                            },
+                            "评分": {
+                                "type": "select",
+                                "select": {"name": douban.rating[5]},
+                            },
+                        },
+                    },
+                ]
+
+            def get_date_relation(self, properties, date):
+                return None
+
+            def update_page(self, page_id, properties):
+                updated.append((page_id, properties))
+
+        douban.notion_helper = BatchNotionHelper()
+        douban.douban_name = "test-user"
+        douban.unknown_dict = {}
+
+        subjects = {
+            "mark": [
+                {
+                    "subject": {
+                        "title": "Existing Movie",
+                        "url": existing_link,
+                        "type": "电影",
+                    },
+                    "create_time": "2026-01-01T12:00:00Z",
+                    "status": "done",
+                    "rating": {"value": 5},
+                },
+                {
+                    "subject": {
+                        "title": "Unchanged Movie",
+                        "url": unchanged_link,
+                        "type": "电影",
+                    },
+                    "create_time": "2026-01-01T12:00:00Z",
+                    "status": "done",
+                    "rating": {"value": 5},
+                    "comment": "好",
+                },
+            ],
+            "doing": [],
+            "done": [],
+        }
+
+        with patch.object(
+            douban,
+            "fetch_subjects",
+            side_effect=lambda user, type_, status: subjects[status],
+        ):
+            with patch.object(
+                douban,
+                "parse_movie",
+                side_effect=AssertionError("existing movie should not fetch page"),
             ):
                 douban.insert_movie()
 
-        self.assertEqual(len(created), 1)
-        self.assertEqual(created[0]["电影名"]["title"][0]["text"]["content"], "Good Movie")
+        self.assertEqual(len(updated), 1)
+        self.assertEqual(updated[0][0], "page-1")
+        self.assertEqual(updated[0][1]["状态"], {"status": {"name": "看过"}})
+        self.assertEqual(
+            updated[0][1]["评分"], {"select": {"name": douban.rating[5]}}
+        )
+
+    def test_insert_movie_uses_api_fallback_after_consecutive_403s(self):
+        created = []
+
+        class BatchNotionHelper(FakeNotionHelper):
+            def query_all(self, database_id):
+                return []
+
+            def get_date_relation(self, properties, date):
+                return None
+
+            def create_page(self, parent, properties, icon):
+                created.append(properties)
+
+        douban.notion_helper = BatchNotionHelper()
+        douban.douban_name = "test-user"
+        douban.unknown_dict = {}
+        results = [
+            {
+                "subject": {
+                    "title": f"Movie {index}",
+                    "url": f"https://movie.douban.com/subject/{index}/",
+                    "pic": {"large": f"https://img.example/{index}.jpg"},
+                    "genres": ["剧情"],
+                    "type": "电影",
+                },
+                "create_time": "2026-01-01T12:00:00Z",
+                "status": "mark",
+            }
+            for index in range(7)
+        ]
+        forbidden = requests.HTTPError(
+            "403 Client Error",
+            response=FakeResponse("", status_code=403),
+        )
+
+        with patch.object(
+            douban,
+            "fetch_subjects",
+            side_effect=lambda user, type_, status: results if status == "mark" else [],
+        ):
+            with patch.object(
+                douban,
+                "parse_movie",
+                side_effect=[forbidden] * 5,
+            ) as parse_movie:
+                douban.insert_movie()
+
+        self.assertEqual(parse_movie.call_count, 5)
+        self.assertEqual(len(created), 7)
+        for index, properties in enumerate(created):
+            self.assertEqual(
+                properties["电影名"]["title"][0]["text"]["content"],
+                f"Movie {index}",
+            )
+
+    def test_fallback_movie_info_uses_subject_metadata(self):
+        movie = douban._fallback_movie_info(
+            {
+                "title": "Fallback Movie",
+                "year": "(2024)",
+                "pic": {"normal": "https://img.example/normal.jpg"},
+                "genres": ["剧情", "动画"],
+                "actors": [
+                    {"name": "演员甲"},
+                    "演员乙 / 演员丙",
+                ],
+                "directors": [{"name": "导演甲"}],
+            }
+        )
+
+        self.assertEqual(movie["电影名"], "Fallback Movie")
+        self.assertEqual(movie["上映年份"], "2024")
+        self.assertEqual(movie["海报"], "https://img.example/normal.jpg")
+        self.assertEqual(movie["分类"], ["category:剧情", "category:动画"])
+        self.assertEqual(
+            movie["演员"],
+            ["actor:演员甲", "actor:演员乙", "actor:演员丙"],
+        )
+        self.assertEqual(movie["导演"], ["director:导演甲"])
 
 
 if __name__ == "__main__":
