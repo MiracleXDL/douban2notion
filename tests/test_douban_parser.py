@@ -13,14 +13,22 @@ import douban
 
 
 class FakeResponse:
-    def __init__(self, content, status_error=None, status_code=200):
+    def __init__(
+        self, content="", status_error=None, status_code=200, json_data=None
+    ):
         self.content = content.encode("utf-8")
         self.status_error = status_error
         self.status_code = status_code
+        self._json_data = json_data
 
     def raise_for_status(self):
         if self.status_error:
             raise self.status_error
+
+    def json(self):
+        if self._json_data is not None:
+            return self._json_data
+        raise ValueError("response has no JSON")
 
 
 class FakeNotionHelper:
@@ -117,7 +125,109 @@ class MovieParserTests(unittest.TestCase):
         self.assertEqual(movie["导演"], ["director:导演甲"])
         self.assertEqual(movie["演员"], ["actor:演员甲"])
 
-    def test_insert_movie_falls_back_when_page_fetch_fails(self):
+    def test_parse_movie_api_maps_mobile_payload(self):
+        payload = {
+            "title": "女王的教室",
+            "year": "2005",
+            "genres": ["剧情"],
+            "countries": ["日本"],
+            "languages": ["日语"],
+            "aka": ["Jo'ô no kyôshitsu", "The Queen's Classroom"],
+            "pubdate": ["2005-07-02(日本)"],
+            "durations": ["54分钟"],
+            "episodes_count": 11,
+            "directors": [{"name": "大塚恭司"}],
+            "actors": [{"name": "天海祐希"}],
+            "pic": {"large": "https://img.example/queen.jpg"},
+        }
+
+        with patch.object(
+            douban.requests,
+            "get",
+            return_value=FakeResponse(json_data=payload),
+        ) as request:
+            movie = douban.parse_movie_api("1465654")
+
+        request.assert_called_once()
+        self.assertEqual(
+            request.call_args.args[0],
+            "https://m.douban.com/rexxar/api/v2/movie/1465654",
+        )
+        self.assertEqual(request.call_args.kwargs["timeout"], 30)
+        self.assertEqual(
+            request.call_args.kwargs["headers"]["Referer"],
+            "https://m.douban.com/movie/subject/1465654/",
+        )
+        self.assertEqual(movie["电影名"], "女王的教室")
+        self.assertEqual(movie["上映年份"], "2005")
+        self.assertEqual(movie["制片地区"], ["日本"])
+        self.assertEqual(movie["语言"], ["日语"])
+        self.assertEqual(
+            movie["又名"], "Jo'ô no kyôshitsu / The Queen's Classroom"
+        )
+        self.assertEqual(movie["分类"], ["category:剧情"])
+        self.assertEqual(movie["上映日期"], "2005-07-02")
+        self.assertEqual(movie["片长时间"], "54分钟")
+        self.assertEqual(movie["集数"], 11)
+        self.assertEqual(movie["演员"], ["actor:天海祐希"])
+        self.assertEqual(movie["导演"], ["director:大塚恭司"])
+        self.assertEqual(movie["海报"], "https://img.example/queen.jpg")
+
+    def test_parse_movie_frodo_api_uses_wechat_endpoint(self):
+        payload = {
+            "title": "女王的教室",
+            "year": "2005",
+            "genres": ["剧情"],
+            "countries": ["日本"],
+            "languages": ["日语"],
+            "aka": ["Jo'ô no kyôshitsu", "The Queen's Classroom"],
+            "pubdate": ["2005-07-02(日本)"],
+            "durations": ["54分钟"],
+            "episodes_count": 11,
+            "directors": [{"name": "大塚恭司"}],
+            "actors": [{"name": "天海祐希"}],
+            "pic": {"large": "https://img.example/queen.jpg"},
+        }
+
+        with patch.object(
+            douban.requests,
+            "get",
+            return_value=FakeResponse(json_data=payload),
+        ) as request:
+            movie = douban.parse_movie_frodo_api("1465654")
+
+        request.assert_called_once()
+        self.assertEqual(
+            request.call_args.args[0],
+            f"https://{douban.DOUBAN_API_HOST}/api/v2/movie/1465654",
+        )
+        self.assertEqual(
+            request.call_args.kwargs["params"],
+            {"apiKey": douban.DOUBAN_API_KEY},
+        )
+        self.assertEqual(request.call_args.kwargs["headers"], douban.headers)
+        self.assertEqual(movie["又名"], "Jo'ô no kyôshitsu / The Queen's Classroom")
+        self.assertEqual(movie["制片地区"], ["日本"])
+        self.assertEqual(movie["语言"], ["日语"])
+
+    def test_parse_movie_api_omits_zero_episode_count(self):
+        payload = {
+            "title": "肖申克的救赎",
+            "year": "1994",
+            "genres": ["剧情"],
+            "countries": ["美国"],
+            "languages": ["英语"],
+            "episodes_count": 0,
+        }
+        with patch.object(
+            douban.requests,
+            "get",
+            return_value=FakeResponse(json_data=payload),
+        ):
+            movie = douban.parse_movie_api("1292052")
+        self.assertIsNone(movie["集数"])
+
+    def test_insert_movie_uses_api_metadata_for_new_movie(self):
         created = []
 
         class BatchNotionHelper(FakeNotionHelper):
@@ -138,89 +248,84 @@ class MovieParserTests(unittest.TestCase):
             "mark": [
                 {
                     "subject": {
-                        "title": "Broken Movie",
-                        "url": "https://movie.douban.com/subject/broken/",
-                        "pic": {"large": "https://img.example/broken.jpg"},
-                        "genres": ["剧情"],
-                        "actors": [{"name": "演员甲"}, {"name": "演员乙 / 演员丙"}],
-                        "directors": [{"name": "导演甲"}],
-                        "year": "2025",
-                        "type": "电影",
+                        "title": "女王的教室",
+                        "url": "https://movie.douban.com/subject/1465654/",
+                        "pic": {"large": "https://img.example/queen.jpg"},
+                        "type": "电视剧",
                     },
                     "create_time": "2026-01-01T12:00:00Z",
                     "status": "mark",
-                },
-                {
-                    "subject": {
-                        "title": "Good Movie",
-                        "url": "https://movie.douban.com/subject/good/",
-                        "type": "电影",
-                    },
-                    "create_time": "2026-01-02T12:00:00Z",
-                    "status": "mark",
-                },
+                }
             ],
             "doing": [],
             "done": [],
         }
 
-        def fake_fetch_subjects(user, type_, status):
-            return subjects[status]
-
-        good_movie = {
-            "电影名": "Good Movie",
-            "上映年份": "2025",
-            "制片地区": [],
-            "分类": [],
-            "语言": [],
-            "又名": "",
-            "上映日期": None,
-            "片长时间": None,
-            "集数": None,
-            "演员": [],
-            "导演": [],
-            "海报": "https://img.example/good.jpg",
+        api_movie = {
+            "电影名": "女王的教室",
+            "上映年份": "2005",
+            "制片地区": ["日本"],
+            "分类": ["category:剧情"],
+            "语言": ["日语"],
+            "又名": "Jo'ô no kyôshitsu / The Queen's Classroom",
+            "上映日期": "2005-07-02",
+            "片长时间": "54分钟",
+            "集数": 11,
+            "演员": ["actor:天海祐希"],
+            "导演": ["director:大塚恭司"],
+            "海报": "https://img.example/queen.jpg",
         }
 
-        with patch.object(douban, "fetch_subjects", side_effect=fake_fetch_subjects):
+        with patch.object(
+            douban,
+            "fetch_subjects",
+            side_effect=lambda user, type_, status: subjects[status],
+        ):
             with patch.object(
                 douban,
-                "parse_movie",
-                side_effect=[
-                    requests.HTTPError(
-                        "403 Client Error",
-                        response=FakeResponse("", status_code=403),
-                    ),
-                    good_movie,
-                ],
-            ) as parse_movie:
-                douban.insert_movie()
+                "parse_movie_frodo_api",
+                return_value=api_movie,
+            ) as parse_movie_frodo_api:
+                with patch.object(
+                    douban,
+                    "parse_movie_api",
+                    side_effect=AssertionError("frodo API should be used first"),
+                ), patch.object(
+                    douban,
+                    "parse_movie",
+                    side_effect=AssertionError("API metadata should be used first"),
+                ):
+                    douban.insert_movie()
 
-        self.assertEqual(parse_movie.call_count, 2)
-        self.assertEqual(len(created), 2)
-        broken = created[0]
+        self.assertEqual(parse_movie_frodo_api.call_count, 1)
+        self.assertEqual(len(created), 1)
+        movie = created[0]
         self.assertEqual(
-            broken["电影名"]["title"][0]["text"]["content"], "Broken Movie"
-        )
-        self.assertEqual(broken["上映年份"]["select"]["name"], "2025")
-        self.assertEqual(broken["分类"]["relation"], [{"id": "category:剧情"}])
-        self.assertEqual(
-            broken["演员"]["relation"],
-            [
-                {"id": "actor:演员甲"},
-                {"id": "actor:演员乙"},
-                {"id": "actor:演员丙"},
-            ],
+            movie["电影名"]["title"][0]["text"]["content"], "女王的教室"
         )
         self.assertEqual(
-            broken["导演"]["relation"], [{"id": "director:导演甲"}]
+            movie["又名"]["rich_text"][0]["text"]["content"],
+            "Jo'ô no kyôshitsu / The Queen's Classroom",
+        )
+        self.assertEqual(movie["上映年份"]["select"]["name"], "2005")
+        self.assertEqual(movie["分类"]["relation"], [{"id": "category:剧情"}])
+        self.assertEqual(
+            movie["制片地区"]["multi_select"], [{"name": "日本"}]
+        )
+        self.assertEqual(movie["语言"]["multi_select"], [{"name": "日语"}])
+        self.assertEqual(movie["集数"]["number"], 11)
+        self.assertEqual(
+            movie["上映日期"]["date"]["start"], "2005-07-02"
         )
         self.assertEqual(
-            broken["海报"]["files"][0]["external"]["url"],
-            "https://img.example/broken.jpg",
+            movie["演员"]["relation"], [{"id": "actor:天海祐希"}]
         )
         self.assertEqual(
-            created[1]["电影名"]["title"][0]["text"]["content"], "Good Movie"
+            movie["导演"]["relation"], [{"id": "director:大塚恭司"}]
+        )
+        self.assertEqual(
+            movie["海报"]["files"][0]["external"]["url"],
+            "https://img.example/queen.jpg",
         )
 
     def test_insert_movie_does_not_fetch_page_for_existing_movie(self):
@@ -248,6 +353,26 @@ class MovieParserTests(unittest.TestCase):
                                 },
                             },
                             "评分": {"type": "select", "select": None},
+                            "又名": {
+                                "type": "rich_text",
+                                "rich_text": [{"plain_text": "Existing Alias"}],
+                            },
+                            "上映年份": {
+                                "type": "select",
+                                "select": {"name": "2025"},
+                            },
+                            "分类": {
+                                "type": "relation",
+                                "relation": [{"id": "category:剧情"}],
+                            },
+                            "制片地区": {
+                                "type": "multi_select",
+                                "multi_select": [{"name": "美国"}],
+                            },
+                            "语言": {
+                                "type": "multi_select",
+                                "multi_select": [{"name": "英语"}],
+                            },
                         },
                     },
                     {
@@ -272,6 +397,26 @@ class MovieParserTests(unittest.TestCase):
                             "评分": {
                                 "type": "select",
                                 "select": {"name": douban.rating[5]},
+                            },
+                            "又名": {
+                                "type": "rich_text",
+                                "rich_text": [{"plain_text": "Unchanged Alias"}],
+                            },
+                            "上映年份": {
+                                "type": "select",
+                                "select": {"name": "2025"},
+                            },
+                            "分类": {
+                                "type": "relation",
+                                "relation": [{"id": "category:剧情"}],
+                            },
+                            "制片地区": {
+                                "type": "multi_select",
+                                "multi_select": [{"name": "美国"}],
+                            },
+                            "语言": {
+                                "type": "multi_select",
+                                "multi_select": [{"name": "英语"}],
                             },
                         },
                     },
@@ -322,10 +467,24 @@ class MovieParserTests(unittest.TestCase):
         ):
             with patch.object(
                 douban,
-                "parse_movie",
-                side_effect=AssertionError("existing movie should not fetch page"),
+                "parse_movie_frodo_api",
+                side_effect=AssertionError("existing movie should not fetch API"),
             ):
-                douban.insert_movie()
+                with patch.object(
+                    douban,
+                    "parse_movie_api",
+                    side_effect=AssertionError(
+                        "existing movie should not fetch API"
+                    ),
+                ):
+                    with patch.object(
+                        douban,
+                        "parse_movie",
+                        side_effect=AssertionError(
+                            "existing movie should not fetch page"
+                        ),
+                    ):
+                        douban.insert_movie()
 
         self.assertEqual(len(updated), 1)
         self.assertEqual(updated[0][0], "page-1")
@@ -334,7 +493,191 @@ class MovieParserTests(unittest.TestCase):
             updated[0][1]["评分"], {"select": {"name": douban.rating[5]}}
         )
 
-    def test_insert_movie_uses_api_fallback_after_consecutive_403s(self):
+    def test_insert_movie_backfills_existing_movie_metadata(self):
+        updated = []
+        link = "https://movie.douban.com/subject/1465654/"
+
+        class BatchNotionHelper(FakeNotionHelper):
+            def query_all(self, database_id):
+                return [
+                    {
+                        "id": "page-backfill",
+                        "properties": {
+                            "豆瓣链接": {"type": "url", "url": link},
+                            "短评": {"type": "rich_text", "rich_text": []},
+                            "状态": {
+                                "type": "status",
+                                "status": {"name": "看过"},
+                            },
+                            "观影日期": {
+                                "type": "date",
+                                "date": {
+                                    "start": "2026-01-01T20:00:00.000",
+                                    "time_zone": "Asia/Shanghai",
+                                },
+                            },
+                            "评分": {
+                                "type": "select",
+                                "select": {"name": douban.rating[5]},
+                            },
+                            "又名": {"type": "rich_text", "rich_text": []},
+                            "上映年份": {"type": "select", "select": None},
+                            "分类": {"type": "relation", "relation": []},
+                            "制片地区": {
+                                "type": "multi_select",
+                                "multi_select": [],
+                            },
+                            "语言": {
+                                "type": "multi_select",
+                                "multi_select": [],
+                            },
+                        },
+                    }
+                ]
+
+            def get_date_relation(self, properties, date):
+                return None
+
+            def update_page(self, page_id, properties):
+                updated.append((page_id, properties))
+
+        douban.notion_helper = BatchNotionHelper()
+        douban.douban_name = "test-user"
+        douban.unknown_dict = {}
+        subjects = {
+            "mark": [
+                {
+                    "subject": {
+                        "title": "女王的教室",
+                        "url": link,
+                        "type": "电视剧",
+                    },
+                    "create_time": "2026-01-01T12:00:00Z",
+                    "status": "done",
+                    "rating": {"value": 5},
+                }
+            ],
+            "doing": [],
+            "done": [],
+        }
+        api_movie = {
+            "电影名": "女王的教室",
+            "上映年份": "2005",
+            "制片地区": ["日本"],
+            "分类": ["category:剧情"],
+            "语言": ["日语"],
+            "又名": "Jo'ô no kyôshitsu / The Queen's Classroom",
+            "上映日期": "2005-07-02",
+            "片长时间": "54分钟",
+            "集数": 11,
+            "演员": ["actor:天海祐希"],
+            "导演": ["director:大塚恭司"],
+            "海报": "https://img.example/queen.jpg",
+        }
+
+        with patch.object(
+            douban,
+            "fetch_subjects",
+            side_effect=lambda user, type_, status: subjects[status],
+        ):
+            with patch.object(
+                douban,
+                "parse_movie_frodo_api",
+                return_value=api_movie,
+            ) as parse_movie_frodo_api:
+                with patch.object(
+                    douban,
+                    "parse_movie_api",
+                    side_effect=AssertionError("frodo API should be used first"),
+                ), patch.object(
+                    douban,
+                    "parse_movie",
+                    side_effect=AssertionError("API should be used first"),
+                ):
+                    douban.insert_movie()
+
+        self.assertEqual(parse_movie_frodo_api.call_count, 1)
+        self.assertEqual(len(updated), 1)
+        page_id, properties = updated[0]
+        self.assertEqual(page_id, "page-backfill")
+        self.assertEqual(
+            properties["又名"]["rich_text"][0]["text"]["content"],
+            "Jo'ô no kyôshitsu / The Queen's Classroom",
+        )
+        self.assertEqual(properties["上映年份"]["select"]["name"], "2005")
+        self.assertEqual(
+            properties["分类"]["relation"], [{"id": "category:剧情"}]
+        )
+        self.assertEqual(
+            properties["制片地区"]["multi_select"], [{"name": "日本"}]
+        )
+        self.assertEqual(
+            properties["语言"]["multi_select"], [{"name": "日语"}]
+        )
+
+    def test_fetch_movie_metadata_uses_abstract_when_api_and_page_fail(self):
+        subject = {
+            "title": "女王的教室",
+            "pic": {"large": "https://img.example/queen.jpg"},
+            "genres": ["剧情"],
+            "actors": [{"name": "天海祐希"}],
+            "directors": [{"name": "大塚恭司"}],
+            "year": "2005",
+        }
+        abstract_movie = {
+            "电影名": "女王的教室",
+            "上映年份": "2005",
+            "制片地区": ["日本"],
+            "分类": ["category:剧情"],
+            "语言": [],
+            "又名": "",
+            "上映日期": None,
+            "片长时间": "54分钟",
+            "集数": 11,
+            "演员": ["actor:天海祐希"],
+            "导演": [],
+            "海报": None,
+        }
+        state = {
+            "frodo_failures": 0,
+            "frodo_disabled": False,
+            "api_failures": 0,
+            "api_disabled": False,
+            "page_failures": 0,
+            "page_disabled": False,
+            "abstract_failures": 0,
+            "abstract_disabled": False,
+        }
+        forbidden = requests.HTTPError(
+            "403 Client Error",
+            response=FakeResponse("", status_code=403),
+        )
+
+        with patch.object(
+            douban, "parse_movie_frodo_api", side_effect=forbidden
+        ), patch.object(
+            douban, "parse_movie_api", side_effect=forbidden
+        ), patch.object(
+            douban, "parse_movie", side_effect=forbidden
+        ), patch.object(
+            douban,
+            "parse_movie_abstract",
+            return_value=abstract_movie,
+        ):
+            info, source = douban._fetch_movie_metadata(
+                "https://movie.douban.com/subject/1465654/",
+                subject,
+                state,
+            )
+
+        self.assertEqual(source, "abstract")
+        self.assertEqual(info["制片地区"], ["日本"])
+        self.assertEqual(info["片长时间"], "54分钟")
+        self.assertEqual(info["集数"], 11)
+        self.assertEqual(info["海报"], "https://img.example/queen.jpg")
+        self.assertEqual(info["导演"], ["director:大塚恭司"])
+
+    def test_insert_movie_uses_subject_fallback_after_endpoint_failures(self):
         created = []
 
         class BatchNotionHelper(FakeNotionHelper):
@@ -357,6 +700,7 @@ class MovieParserTests(unittest.TestCase):
                     "url": f"https://movie.douban.com/subject/{index}/",
                     "pic": {"large": f"https://img.example/{index}.jpg"},
                     "genres": ["剧情"],
+                    "year": "2025",
                     "type": "电影",
                 },
                 "create_time": "2026-01-01T12:00:00Z",
@@ -376,17 +720,36 @@ class MovieParserTests(unittest.TestCase):
         ):
             with patch.object(
                 douban,
+                "parse_movie_frodo_api",
+                side_effect=[forbidden] * 5,
+            ) as parse_movie_frodo_api, patch.object(
+                douban,
+                "parse_movie_api",
+                side_effect=[forbidden] * 5,
+            ) as parse_movie_api, patch.object(
+                douban,
                 "parse_movie",
                 side_effect=[forbidden] * 5,
-            ) as parse_movie:
+            ) as parse_movie, patch.object(
+                douban,
+                "parse_movie_abstract",
+                side_effect=[forbidden] * 5,
+            ) as parse_movie_abstract:
                 douban.insert_movie()
 
+        self.assertEqual(parse_movie_frodo_api.call_count, 5)
+        self.assertEqual(parse_movie_api.call_count, 5)
         self.assertEqual(parse_movie.call_count, 5)
+        self.assertEqual(parse_movie_abstract.call_count, 5)
         self.assertEqual(len(created), 7)
         for index, properties in enumerate(created):
             self.assertEqual(
                 properties["电影名"]["title"][0]["text"]["content"],
                 f"Movie {index}",
+            )
+            self.assertEqual(properties["上映年份"]["select"]["name"], "2025")
+            self.assertEqual(
+                properties["分类"]["relation"], [{"id": "category:剧情"}]
             )
 
     def test_fallback_movie_info_uses_subject_metadata(self):

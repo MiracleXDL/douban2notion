@@ -13,7 +13,25 @@ import re
 from datetime import datetime
 DOUBAN_API_HOST = os.getenv("DOUBAN_API_HOST", "frodo.douban.com")
 DOUBAN_API_KEY = os.getenv("DOUBAN_API_KEY", "0ac44ae016490db2204ce0a042db2916")
-PAGE_FORBIDDEN_THRESHOLD = 5
+DOUBAN_MOBILE_USER_AGENT = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
+)
+ENDPOINT_FAILURE_THRESHOLD = 5
+CORE_METADATA_FIELDS = ("又名", "上映年份", "分类", "制片地区", "语言")
+MOVIE_METADATA_FIELDS = (
+    "上映年份",
+    "制片地区",
+    "分类",
+    "语言",
+    "又名",
+    "上映日期",
+    "片长时间",
+    "集数",
+    "演员",
+    "导演",
+    "海报",
+)
 
 from config import (
     movie_properties_type_dict,
@@ -100,6 +118,7 @@ def insert_movie():
             "状态": movie.get("状态"),
             "观影日期": movie.get("观影日期"),
             "评分": movie.get("评分"),
+            **{key: movie.get(key) for key in MOVIE_METADATA_FIELDS},
             "page_id": i.get("id"),
         }
     results = []
@@ -109,12 +128,22 @@ def insert_movie():
         "total": len(results),
         "inserted": 0,
         "updated": 0,
+        "backfilled": 0,
         "unchanged": 0,
         "fallback": 0,
+        "incomplete": 0,
         "skipped": 0,
     }
-    consecutive_forbidden = 0
-    page_fetch_disabled = False
+    metadata_state = {
+        "frodo_failures": 0,
+        "frodo_disabled": False,
+        "api_failures": 0,
+        "api_disabled": False,
+        "page_failures": 0,
+        "page_disabled": False,
+        "abstract_failures": 0,
+        "abstract_disabled": False,
+    }
     for result in results:
         movie = {}
         subject = result.get("subject") or {}
@@ -143,12 +172,28 @@ def insert_movie():
             movie["短评"] = result.get("comment")
         existing_movie = notion_movie_dict.get(movie.get("豆瓣链接"))
         if existing_movie:
-            if (
+            basic_changed = (
                 existing_movie.get("观影日期") != movie.get("观影日期")
                 or existing_movie.get("短评") != movie.get("短评")
                 or existing_movie.get("状态") != movie.get("状态")
                 or existing_movie.get("评分") != movie.get("评分")
-            ):
+            )
+            missing_metadata = _metadata_is_incomplete(existing_movie)
+            backfill_updates = {}
+            if missing_metadata:
+                metadata, source = _fetch_movie_metadata(link, subject, metadata_state)
+                if source not in ("frodo_api", "api"):
+                    summary["fallback"] += 1
+                for key in MOVIE_METADATA_FIELDS:
+                    value = metadata.get(key)
+                    if not _has_value(existing_movie.get(key)) and _has_value(value):
+                        backfill_updates[key] = value
+                if backfill_updates:
+                    movie.update(backfill_updates)
+                    summary["backfilled"] += 1
+                if _metadata_is_incomplete({**existing_movie, **backfill_updates}):
+                    summary["incomplete"] += 1
+            if basic_changed or backfill_updates:
                 properties = utils.get_properties(movie, movie_properties_type_dict)
                 notion_helper.get_date_relation(properties, create_time)
                 notion_helper.update_page(
@@ -159,35 +204,12 @@ def insert_movie():
                 summary["unchanged"] += 1
             continue
 
-        if page_fetch_disabled:
-            movie.update(_fallback_movie_info(subject))
+        metadata, source = _fetch_movie_metadata(link, subject, metadata_state)
+        if source not in ("frodo_api", "api"):
             summary["fallback"] += 1
-        else:
-            try:
-                movie.update(parse_movie(link, fallback_subject=subject))
-                consecutive_forbidden = 0
-            except (requests.RequestException, ValueError) as error:
-                if _is_forbidden_error(error):
-                    consecutive_forbidden += 1
-                    if consecutive_forbidden >= PAGE_FORBIDDEN_THRESHOLD:
-                        page_fetch_disabled = True
-                        print("豆瓣页面连续返回 403，后续新电影改用豆瓣 API 元数据")
-                else:
-                    consecutive_forbidden = 0
-                print(f"电影页面解析失败，改用豆瓣 API 元数据：{error}")
-                movie.update(_fallback_movie_info(subject))
-                summary["fallback"] += 1
-            else:
-                if not (movie.get("分类") or movie.get("演员") or movie.get("导演")):
-                    fallback_info = _fallback_movie_info(subject)
-                    used_fallback = False
-                    for key, value in fallback_info.items():
-                        if not movie.get(key):
-                            movie[key] = value
-                            if value:
-                                used_fallback = True
-                    if used_fallback:
-                        summary["fallback"] += 1
+        movie.update(metadata)
+        if _metadata_is_incomplete(movie):
+            summary["incomplete"] += 1
 
         if not movie.get("电影名"):
             print("跳过一条没有电影名的记录")
@@ -214,8 +236,10 @@ def insert_movie():
         f"共 {summary['total']} 条，"
         f"新增 {summary['inserted']} 条，"
         f"更新 {summary['updated']} 条，"
+        f"补全 {summary['backfilled']} 条，"
         f"无变化 {summary['unchanged']} 条，"
-        f"API 回退 {summary['fallback']} 条，"
+        f"备用来源 {summary['fallback']} 条，"
+        f"资料仍不完整 {summary['incomplete']} 条，"
         f"跳过 {summary['skipped']} 条"
     )
 
@@ -449,15 +473,69 @@ def _split_info_values(value):
 
 
 def _extract_count(value):
+    value = _clean_text(value)
     if not value:
         return None
     match = re.search(r"\d+", value)
     return int(match.group()) if match else None
 
 
-def _is_forbidden_error(error):
+def _has_value(value):
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple, dict, set)):
+        return bool(value)
+    return value != 0
+
+
+def _clean_list(values):
+    if not values:
+        return []
+    if isinstance(values, str):
+        values = [values]
+    cleaned = []
+    for value in values:
+        text = _clean_text(value)
+        if text:
+            cleaned.append(text)
+    return cleaned
+
+
+def _extract_year_value(value):
+    match = re.search(r"\d{4}", _clean_text(value) or "")
+    return match.group() if match else None
+
+
+def _extract_subject_id(link):
+    match = re.search(r"/subject/(\d+)", link or "")
+    return match.group(1) if match else None
+
+
+def _is_not_found_error(error):
     response = getattr(error, "response", None)
-    return getattr(response, "status_code", None) == 403
+    return getattr(response, "status_code", None) == 404
+
+
+def _endpoint_failed(state, prefix, error, label):
+    if _is_not_found_error(error):
+        state[f"{prefix}_failures"] = 0
+        return
+    state[f"{prefix}_failures"] += 1
+    if (
+        state[f"{prefix}_failures"] >= ENDPOINT_FAILURE_THRESHOLD
+        and not state[f"{prefix}_disabled"]
+    ):
+        state[f"{prefix}_disabled"] = True
+        print(f"{label}连续失败，本轮后续改用备用来源")
+
+
+def _metadata_is_incomplete(movie):
+    missing = sum(
+        not _has_value(movie.get(key)) for key in CORE_METADATA_FIELDS
+    )
+    return missing >= 2
 
 
 def _get_relation_ids(names, database_id, icon):
@@ -505,10 +583,9 @@ def _fallback_movie_info(subject):
 
     genres = _subject_names(subject.get("genres"))
     directors = _subject_names(subject.get("directors"))
-    year_match = re.search(r"\d{4}", _clean_text(subject.get("year")) or "")
     return {
         "电影名": _clean_text(subject.get("title")),
-        "上映年份": year_match.group() if year_match else None,
+        "上映年份": _extract_year_value(subject.get("year")),
         "制片地区": [],
         "分类": _get_relation_ids(
             genres, notion_helper.category_database_id, TAG_ICON_URL
@@ -526,6 +603,192 @@ def _fallback_movie_info(subject):
         ),
         "海报": cover,
     }
+
+
+def _fill_missing_movie_info(info, subject):
+    if all(_has_value(info.get(key)) for key in CORE_METADATA_FIELDS):
+        return info
+    fallback = _fallback_movie_info(subject)
+    for key, value in fallback.items():
+        if not _has_value(info.get(key)) and _has_value(value):
+            info[key] = value
+    return info
+
+
+def _movie_info_from_api_payload(data, fallback_subject=None):
+    if not isinstance(data, dict) or not _clean_text(data.get("title")):
+        raise ValueError("豆瓣详情接口返回格式异常")
+
+    fallback_subject = fallback_subject or {}
+    genres = _clean_list(data.get("genres"))
+    countries = _clean_list(data.get("countries"))
+    languages = _clean_list(data.get("languages"))
+    aka = _clean_list(data.get("aka"))
+    pubdates = _clean_list(data.get("pubdate"))
+    release_date_value = _clean_text(data.get("release_date"))
+    if release_date_value:
+        pubdates.append(release_date_value)
+    durations = _clean_list(data.get("durations"))
+    actors = _subject_names(data.get("actors"))
+    directors = _subject_names(data.get("directors"))
+    pic = data.get("pic") or {}
+    fallback_pic = fallback_subject.get("pic") or {}
+    cover = (
+        _clean_text(pic.get("large"))
+        or _clean_text(pic.get("normal"))
+        or _clean_text(data.get("cover_url"))
+        or _clean_text(fallback_pic.get("large"))
+    )
+    episodes_count = _extract_count(data.get("episodes_count"))
+    return {
+        "电影名": _clean_text(data.get("title")),
+        "上映年份": _extract_year_value(data.get("year")),
+        "制片地区": countries,
+        "分类": _get_relation_ids(
+            genres, notion_helper.category_database_id, TAG_ICON_URL
+        ),
+        "语言": languages,
+        "又名": " / ".join(aka),
+        "上映日期": extract_earliest_date(pubdates),
+        "片长时间": " / ".join(durations) or None,
+        "集数": episodes_count or None,
+        "演员": _get_relation_ids(
+            actors[:5], notion_helper.actor_database_id, USER_ICON_URL
+        ),
+        "导演": _get_relation_ids(
+            directors[:5], notion_helper.director_database_id, USER_ICON_URL
+        ),
+        "海报": cover,
+    }
+
+
+def parse_movie_frodo_api(subject_id, fallback_subject=None):
+    url = f"https://{DOUBAN_API_HOST}/api/v2/movie/{subject_id}"
+    response = requests.get(
+        url,
+        params={"apiKey": DOUBAN_API_KEY},
+        headers=headers,
+        timeout=30,
+    )
+    response.raise_for_status()
+    return _movie_info_from_api_payload(
+        response.json(), fallback_subject=fallback_subject
+    )
+
+
+def parse_movie_api(subject_id, fallback_subject=None):
+    url = f"https://m.douban.com/rexxar/api/v2/movie/{subject_id}"
+    request_headers = {
+        "User-Agent": DOUBAN_MOBILE_USER_AGENT,
+        "Referer": f"https://m.douban.com/movie/subject/{subject_id}/",
+    }
+    response = requests.get(url, headers=request_headers, timeout=30)
+    response.raise_for_status()
+    return _movie_info_from_api_payload(
+        response.json(), fallback_subject=fallback_subject
+    )
+
+
+def parse_movie_abstract(subject_id, fallback_subject=None):
+    response = requests.get(
+        "https://movie.douban.com/j/subject_abstract",
+        params={"subject_id": subject_id},
+        headers={
+            "User-Agent": DOUBAN_MOBILE_USER_AGENT,
+            "Referer": f"https://movie.douban.com/subject/{subject_id}/",
+        },
+        timeout=30,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    subject = payload.get("subject") if isinstance(payload, dict) else None
+    if not isinstance(subject, dict) or not subject:
+        raise ValueError("豆瓣摘要接口缺少电影资料")
+
+    fallback_subject = fallback_subject or {}
+    title = _clean_text(fallback_subject.get("title")) or _clean_text(
+        subject.get("title")
+    )
+    if not title:
+        raise ValueError("豆瓣摘要接口缺少电影标题")
+
+    region = subject.get("region")
+    if isinstance(region, str):
+        countries = _split_info_values(region)
+    else:
+        countries = _clean_list(region)
+    genres = _clean_list(subject.get("types"))
+    actors = _clean_list(subject.get("actors"))
+    directors = _clean_list(subject.get("directors"))
+    durations = _clean_list(subject.get("duration"))
+    pic = fallback_subject.get("pic") or {}
+    cover = _clean_text(pic.get("large")) or _clean_text(pic.get("normal"))
+    episodes_count = _extract_count(subject.get("episodes_count"))
+    return {
+        "电影名": title,
+        "上映年份": _extract_year_value(
+            subject.get("release_year") or subject.get("title")
+        ),
+        "制片地区": countries,
+        "分类": _get_relation_ids(
+            genres, notion_helper.category_database_id, TAG_ICON_URL
+        ),
+        "语言": [],
+        "又名": "",
+        "上映日期": None,
+        "片长时间": " / ".join(durations) or None,
+        "集数": episodes_count or None,
+        "演员": _get_relation_ids(
+            actors[:5], notion_helper.actor_database_id, USER_ICON_URL
+        ),
+        "导演": _get_relation_ids(
+            directors[:5], notion_helper.director_database_id, USER_ICON_URL
+        ),
+        "海报": cover,
+    }
+
+
+def _fetch_movie_metadata(link, subject, state):
+    subject_id = _extract_subject_id(link)
+    if subject_id and not state["frodo_disabled"]:
+        try:
+            info = parse_movie_frodo_api(subject_id, fallback_subject=subject)
+            state["frodo_failures"] = 0
+            return _fill_missing_movie_info(info, subject), "frodo_api"
+        except (requests.RequestException, ValueError) as error:
+            _endpoint_failed(state, "frodo", error, "豆瓣微信详情接口")
+
+    if subject_id and not state["api_disabled"]:
+        try:
+            info = parse_movie_api(subject_id, fallback_subject=subject)
+            state["api_failures"] = 0
+            return _fill_missing_movie_info(info, subject), "api"
+        except (requests.RequestException, ValueError) as error:
+            _endpoint_failed(state, "api", error, "豆瓣详情接口")
+
+    if not state["page_disabled"]:
+        try:
+            info = parse_movie(link, fallback_subject=subject)
+            if not any(_has_value(info.get(key)) for key in CORE_METADATA_FIELDS):
+                raise ValueError("电影页面缺少详情")
+            state["page_failures"] = 0
+            return _fill_missing_movie_info(info, subject), "page"
+        except (requests.RequestException, ValueError) as error:
+            _endpoint_failed(state, "page", error, "豆瓣电影页面")
+
+    if subject_id and not state["abstract_disabled"]:
+        try:
+            info = parse_movie_abstract(subject_id, fallback_subject=subject)
+            state["abstract_failures"] = 0
+            merged = _fallback_movie_info(subject)
+            for key, value in info.items():
+                if _has_value(value):
+                    merged[key] = value
+            return merged, "abstract"
+        except (requests.RequestException, ValueError) as error:
+            _endpoint_failed(state, "abstract", error, "豆瓣摘要接口")
+
+    return _fallback_movie_info(subject), "subject"
 
 
 def parse_movie(link, fallback_subject=None):
