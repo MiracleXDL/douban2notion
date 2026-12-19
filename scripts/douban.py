@@ -129,6 +129,7 @@ def insert_movie():
         "inserted": 0,
         "updated": 0,
         "backfilled": 0,
+        "history_backfilled": 0,
         "unchanged": 0,
         "fallback": 0,
         "incomplete": 0,
@@ -144,6 +145,7 @@ def insert_movie():
         "abstract_failures": 0,
         "abstract_disabled": False,
     }
+    seen_links = set()
     for result in results:
         movie = {}
         subject = result.get("subject") or {}
@@ -158,6 +160,7 @@ def insert_movie():
             print("跳过一条没有豆瓣链接的电影记录")
             summary["skipped"] += 1
             continue
+        seen_links.add(link)
         create_time = result.get("create_time")
         create_time = pendulum.parse(create_time, tz=utils.tz)
         # 时间上传到Notion会丢掉秒的信息，这里直接将秒设置为0
@@ -184,10 +187,9 @@ def insert_movie():
                 metadata, source = _fetch_movie_metadata(link, subject, metadata_state)
                 if source not in ("frodo_api", "api"):
                     summary["fallback"] += 1
-                for key in MOVIE_METADATA_FIELDS:
-                    value = metadata.get(key)
-                    if not _has_value(existing_movie.get(key)) and _has_value(value):
-                        backfill_updates[key] = value
+                backfill_updates = _metadata_backfill_updates(
+                    existing_movie, metadata
+                )
                 if backfill_updates:
                     movie.update(backfill_updates)
                     summary["backfilled"] += 1
@@ -231,12 +233,34 @@ def insert_movie():
         )
         summary["inserted"] += 1
 
+    for link, existing_movie in notion_movie_dict.items():
+        if not link or link in seen_links:
+            continue
+        if not _metadata_is_incomplete(existing_movie):
+            continue
+        metadata, source = _fetch_movie_metadata(link, {}, metadata_state)
+        if source not in ("frodo_api", "api"):
+            summary["fallback"] += 1
+        backfill_updates = _metadata_backfill_updates(existing_movie, metadata)
+        if not backfill_updates:
+            continue
+        properties = utils.get_properties(
+            backfill_updates, movie_properties_type_dict
+        )
+        notion_helper.update_page(
+            page_id=existing_movie.get("page_id"), properties=properties
+        )
+        summary["backfilled"] += 1
+        summary["history_backfilled"] += 1
+        summary["updated"] += 1
+
     print(
         "同步汇总："
         f"共 {summary['total']} 条，"
         f"新增 {summary['inserted']} 条，"
         f"更新 {summary['updated']} 条，"
         f"补全 {summary['backfilled']} 条，"
+        f"其中历史补全 {summary['history_backfilled']} 条，"
         f"无变化 {summary['unchanged']} 条，"
         f"备用来源 {summary['fallback']} 条，"
         f"资料仍不完整 {summary['incomplete']} 条，"
@@ -536,6 +560,15 @@ def _metadata_is_incomplete(movie):
         not _has_value(movie.get(key)) for key in CORE_METADATA_FIELDS
     )
     return missing >= 2
+
+
+def _metadata_backfill_updates(existing_movie, metadata):
+    updates = {}
+    for key in MOVIE_METADATA_FIELDS:
+        value = metadata.get(key)
+        if not _has_value(existing_movie.get(key)) and _has_value(value):
+            updates[key] = value
+    return updates
 
 
 def _get_relation_ids(names, database_id, icon):

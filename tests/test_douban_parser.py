@@ -1,5 +1,7 @@
 import sys
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -614,6 +616,107 @@ class MovieParserTests(unittest.TestCase):
         self.assertEqual(
             properties["语言"]["multi_select"], [{"name": "日语"}]
         )
+
+    def test_insert_movie_backfills_notion_only_movie_metadata(self):
+        updated = []
+        link = "https://movie.douban.com/subject/1465654/"
+
+        class BatchNotionHelper(FakeNotionHelper):
+            def query_all(self, database_id):
+                return [
+                    {
+                        "id": "page-history",
+                        "properties": {
+                            "豆瓣链接": {"type": "url", "url": link},
+                            "短评": {"type": "rich_text", "rich_text": []},
+                            "状态": {
+                                "type": "status",
+                                "status": {"name": "看过"},
+                            },
+                            "观影日期": {
+                                "type": "date",
+                                "date": {
+                                    "start": "2026-01-01T20:00:00.000",
+                                    "time_zone": "Asia/Shanghai",
+                                },
+                            },
+                            "评分": {
+                                "type": "select",
+                                "select": {"name": douban.rating[4]},
+                            },
+                            "上映年份": {
+                                "type": "select",
+                                "select": {"name": "1999"},
+                            },
+                            "语言": {
+                                "type": "multi_select",
+                                "multi_select": [{"name": "英语"}],
+                            },
+                            "又名": {"type": "rich_text", "rich_text": []},
+                            "分类": {"type": "relation", "relation": []},
+                            "制片地区": {
+                                "type": "multi_select",
+                                "multi_select": [],
+                            },
+                        },
+                    }
+                ]
+
+            def get_date_relation(self, properties, date):
+                raise AssertionError("historical backfill should keep date relation")
+
+            def update_page(self, page_id, properties):
+                updated.append((page_id, properties))
+
+        douban.notion_helper = BatchNotionHelper()
+        douban.douban_name = "test-user"
+        douban.unknown_dict = {}
+        api_movie = {
+            "电影名": "女王的教室",
+            "上映年份": "2005",
+            "制片地区": ["日本"],
+            "分类": ["category:剧情"],
+            "语言": ["日语"],
+            "又名": "Jo'ô no kyôshitsu / The Queen's Classroom",
+            "上映日期": "2005-07-02",
+            "片长时间": "54分钟",
+            "集数": 11,
+            "演员": ["actor:天海祐希"],
+            "导演": ["director:大塚恭司"],
+            "海报": "https://img.example/queen.jpg",
+        }
+        output = StringIO()
+
+        with patch.object(douban, "fetch_subjects", return_value=[]):
+            with patch.object(
+                douban,
+                "parse_movie_frodo_api",
+                return_value=api_movie,
+            ) as parse_movie_frodo_api, redirect_stdout(output):
+                douban.insert_movie()
+
+        parse_movie_frodo_api.assert_called_once_with(
+            "1465654", fallback_subject={}
+        )
+        self.assertEqual(len(updated), 1)
+        page_id, properties = updated[0]
+        self.assertEqual(page_id, "page-history")
+        self.assertNotIn("上映年份", properties)
+        self.assertNotIn("语言", properties)
+        self.assertNotIn("状态", properties)
+        self.assertNotIn("评分", properties)
+        self.assertNotIn("观影日期", properties)
+        self.assertEqual(
+            properties["又名"]["rich_text"][0]["text"]["content"],
+            "Jo'ô no kyôshitsu / The Queen's Classroom",
+        )
+        self.assertEqual(
+            properties["分类"]["relation"], [{"id": "category:剧情"}]
+        )
+        self.assertEqual(
+            properties["制片地区"]["multi_select"], [{"name": "日本"}]
+        )
+        self.assertIn("其中历史补全 1 条", output.getvalue())
 
     def test_fetch_movie_metadata_uses_abstract_when_api_and_page_fail(self):
         subject = {
