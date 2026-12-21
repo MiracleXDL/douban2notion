@@ -37,10 +37,60 @@ class FakeNotionHelper:
     category_database_id = "category"
     actor_database_id = "actor"
     director_database_id = "director"
+    author_database_id = "author"
     movie_database_id = "movie"
+    book_database_id = "book"
 
     def get_relation_id(self, name, database_id, icon):
         return f"{database_id}:{name}"
+
+
+def make_existing_book_page(link, status="想读", year="2006"):
+    return {
+        "id": "page-book",
+        "properties": {
+            "豆瓣链接": {"type": "url", "url": link},
+            "短评": {"type": "rich_text", "rich_text": []},
+            "状态": {"type": "status", "status": {"name": status}},
+            "日期": {
+                "type": "date",
+                "date": {
+                    "start": "2026-01-01T20:00:00.000",
+                    "time_zone": "Asia/Shanghai",
+                },
+            },
+            "评分": {"type": "select", "select": None},
+            "书籍名": {
+                "type": "title",
+                "title": [{"plain_text": "家庭收纳1000例"}],
+            },
+            "出版年份": {
+                "type": "select",
+                "select": {"name": year} if year else None,
+            },
+            "作者": {
+                "type": "relation",
+                "relation": [{"id": "author:作者甲"}],
+            },
+            "出版社": {
+                "type": "multi_select",
+                "multi_select": [{"name": "出版社甲"}],
+            },
+            "海报": {
+                "type": "files",
+                "files": [
+                    {
+                        "type": "external",
+                        "external": {"url": "https://img.example/cover.jpg"},
+                    }
+                ],
+            },
+            "ISBN": {
+                "type": "rich_text",
+                "rich_text": [{"plain_text": "9787538432855"}],
+            },
+        },
+    }
 
 
 class MovieParserTests(unittest.TestCase):
@@ -879,6 +929,604 @@ class MovieParserTests(unittest.TestCase):
             ["actor:演员甲", "actor:演员乙", "actor:演员丙"],
         )
         self.assertEqual(movie["导演"], ["director:导演甲"])
+
+
+class BookParserTests(unittest.TestCase):
+    def setUp(self):
+        self.notion_helper = FakeNotionHelper()
+        self.notion_helper_original = getattr(douban, "notion_helper", None)
+        douban.notion_helper = self.notion_helper
+        douban.douban_name = "test-user"
+        douban.unknown_dict = {}
+
+    def tearDown(self):
+        if self.notion_helper_original is None:
+            del douban.notion_helper
+        else:
+            douban.notion_helper = self.notion_helper_original
+
+    def test_parse_book_extracts_current_page_markup(self):
+        html = """
+        <html>
+          <head><title>家庭收纳1000例 (豆瓣)</title></head>
+          <body>
+            <span property="v:itemreviewed">家庭收纳1000例</span>
+            <div id="mainpic">
+              <img src="https://img.example/book.jpg">
+            </div>
+            <div id="info">
+              <span class="pl">作者</span>:
+              <a href="/author/1">作者甲</a> /
+              <a href="/author/2">作者乙</a><br>
+              <span class="pl">出版社:</span>
+              <a href="/press/1">出版社甲</a><br>
+              <span class="pl">出版时间:</span> 2006-5<br>
+              <span class="pl">ISBN:</span> 9787538432855<br>
+              <span class="pl">原作名:</span> Original Title<br>
+            </div>
+            <div class="intro">这是一本收纳书。</div>
+          </body>
+        </html>
+        """
+
+        with patch.object(
+            douban.requests,
+            "get",
+            return_value=FakeResponse(html),
+        ) as request:
+            book = douban.parse_book(
+                "https://book.douban.com/subject/1799984/"
+            )
+
+        request.assert_called_once()
+        self.assertEqual(request.call_args.kwargs["timeout"], 30)
+        self.assertEqual(book["书籍名"], "家庭收纳1000例")
+        self.assertEqual(book["海报"], "https://img.example/book.jpg")
+        self.assertEqual(book["作者"], ["author:作者甲", "author:作者乙"])
+        self.assertEqual(book["出版社"], ["出版社甲"])
+        self.assertEqual(book["出版年份"], "2006")
+        self.assertEqual(book["ISBN"], "9787538432855")
+        self.assertEqual(book["原作名"], "Original Title")
+        self.assertEqual(book["简介"], "这是一本收纳书。")
+
+    def test_parse_book_raises_clean_error_for_blocked_page(self):
+        blocked_html = """
+        <html>
+          <head><title>豆瓣读书</title></head>
+          <body>请登录后继续访问</body>
+        </html>
+        """
+        with patch.object(
+            douban.requests,
+            "get",
+            return_value=FakeResponse(blocked_html),
+        ):
+            with self.assertRaises(ValueError):
+                douban.parse_book(
+                    "https://book.douban.com/subject/1799984/"
+                )
+
+        forbidden = requests.HTTPError(
+            "403 Client Error",
+            response=FakeResponse("", status_code=403),
+        )
+        with patch.object(
+            douban.requests,
+            "get",
+            return_value=FakeResponse("", status_error=forbidden),
+        ):
+            with self.assertRaises(requests.HTTPError):
+                douban.parse_book(
+                    "https://book.douban.com/subject/1799984/"
+                )
+
+    def test_parse_book_frodo_api_maps_payload_and_skips_unused_authors(self):
+        payload = {
+            "title": "人类简史",
+            "book_subtitle": "从动物到上帝",
+            "author": ["尤瓦尔·赫拉利"],
+            "press": ["中信出版社"],
+            "pubdate": ["2014-11"],
+            "pic": {
+                "large": "https://img.example/human-history.jpg"
+            },
+            "intro": "十万年前，地球上至少有六种不同的人。",
+        }
+
+        with patch.object(
+            douban.requests,
+            "get",
+            return_value=FakeResponse(json_data=payload),
+        ) as request:
+            book = douban.parse_book_frodo_api(
+                "25985021", resolve_author=False
+            )
+
+        self.assertEqual(
+            request.call_args.args[0],
+            f"https://{douban.DOUBAN_API_HOST}/api/v2/book/25985021",
+        )
+        self.assertIn("apiKey", request.call_args.kwargs["params"])
+        self.assertEqual(request.call_args.kwargs["timeout"], 30)
+        self.assertEqual(book["书籍名"], "人类简史")
+        self.assertEqual(book["副标题"], "从动物到上帝")
+        self.assertEqual(book["出版年份"], "2014")
+        self.assertEqual(book["出版社"], ["中信出版社"])
+        self.assertEqual(
+            book["海报"], "https://img.example/human-history.jpg"
+        )
+        self.assertNotIn("作者", book)
+
+        with patch.object(
+            douban.requests,
+            "get",
+            return_value=FakeResponse(json_data=payload),
+        ):
+            book = douban.parse_book_frodo_api("25985021")
+        self.assertEqual(
+            book["作者"], ["author:尤瓦尔·赫拉利"]
+        )
+
+    def test_parse_book_api_maps_mobile_payload(self):
+        payload = {
+            "title": "小家越住越懒",
+            "author": ["逯薇"],
+            "press": ["中信"],
+            "pubdate": ["2026-11"],
+            "cover_url": "https://img.example/small-home.jpg",
+        }
+        with patch.object(
+            douban.requests,
+            "get",
+            return_value=FakeResponse(json_data=payload),
+        ) as request:
+            book = douban.parse_book_api("39069689")
+
+        self.assertEqual(
+            request.call_args.args[0],
+            "https://m.douban.com/rexxar/api/v2/book/39069689",
+        )
+        self.assertEqual(
+            request.call_args.kwargs["headers"]["Referer"],
+            "https://m.douban.com/book/subject/39069689/",
+        )
+        self.assertEqual(book["书籍名"], "小家越住越懒")
+        self.assertEqual(book["作者"], ["author:逯薇"])
+        self.assertEqual(book["出版社"], ["中信"])
+        self.assertEqual(book["出版年份"], "2026")
+        self.assertEqual(book["海报"], "https://img.example/small-home.jpg")
+
+    def test_insert_book_skips_page_fetch_for_unchanged_existing_book(self):
+        link = "https://book.douban.com/subject/1799984/"
+
+        class BatchNotionHelper(FakeNotionHelper):
+            def query_all(self, database_id):
+                return [make_existing_book_page(link)]
+
+            def update_page(self, page_id, properties):
+                raise AssertionError("unchanged book should not be updated")
+
+        douban.notion_helper = BatchNotionHelper()
+        subjects = {
+            "mark": [
+                {
+                    "subject": {
+                        "title": "家庭收纳1000例",
+                        "url": link,
+                    },
+                    "create_time": "2026-01-01T12:00:00Z",
+                    "status": "mark",
+                }
+            ],
+            "doing": [],
+            "done": [],
+        }
+        output = StringIO()
+        with patch.object(
+            douban,
+            "fetch_subjects",
+            side_effect=lambda user, type_, status: subjects[status],
+        ), patch.object(
+            douban,
+            "parse_book_frodo_api",
+            side_effect=AssertionError("unchanged book should not fetch API"),
+        ), patch.object(
+            douban,
+            "parse_book_api",
+            side_effect=AssertionError("unchanged book should not fetch API"),
+        ), patch.object(
+            douban,
+            "parse_book",
+            side_effect=AssertionError("unchanged book should not fetch page"),
+        ), redirect_stdout(output):
+            douban.insert_book()
+
+        self.assertIn("无变化 1 条", output.getvalue())
+
+    def test_insert_book_updates_existing_basic_fields_without_page_fetch(self):
+        link = "https://book.douban.com/subject/1799984/"
+        updated = []
+        date_relations = []
+
+        class BatchNotionHelper(FakeNotionHelper):
+            def query_all(self, database_id):
+                return [make_existing_book_page(link)]
+
+            def get_date_relation(self, properties, date):
+                date_relations.append(properties)
+
+            def update_page(self, page_id, properties):
+                updated.append((page_id, properties))
+
+        douban.notion_helper = BatchNotionHelper()
+        subjects = {
+            "mark": [],
+            "doing": [],
+            "done": [
+                {
+                    "subject": {
+                        "title": "家庭收纳1000例",
+                        "url": link,
+                    },
+                    "create_time": "2026-01-01T12:00:00Z",
+                    "status": "done",
+                    "rating": {"value": 5},
+                    "comment": "很好",
+                }
+            ],
+        }
+        with patch.object(
+            douban,
+            "fetch_subjects",
+            side_effect=lambda user, type_, status: subjects[status],
+        ), patch.object(
+            douban,
+            "parse_book_frodo_api",
+            side_effect=AssertionError("existing book should not fetch API"),
+        ), patch.object(
+            douban,
+            "parse_book_api",
+            side_effect=AssertionError("existing book should not fetch API"),
+        ), patch.object(
+            douban,
+            "parse_book",
+            side_effect=AssertionError("existing book should not fetch page"),
+        ):
+            douban.insert_book()
+
+        self.assertEqual(len(updated), 1)
+        page_id, properties = updated[0]
+        self.assertEqual(page_id, "page-book")
+        self.assertEqual(properties["状态"], {"status": {"name": "读过"}})
+        self.assertEqual(
+            properties["评分"], {"select": {"name": douban.rating[5]}}
+        )
+        self.assertEqual(
+            properties["短评"]["rich_text"][0]["text"]["content"], "很好"
+        )
+        self.assertNotIn("出版年份", properties)
+        self.assertEqual(len(date_relations), 1)
+
+    def test_insert_book_backfills_existing_metadata_via_api_only(self):
+        link = "https://book.douban.com/subject/1799984/"
+        updated = []
+
+        class BatchNotionHelper(FakeNotionHelper):
+            def query_all(self, database_id):
+                return [make_existing_book_page(link, year=None)]
+
+            def get_date_relation(self, properties, date):
+                raise AssertionError(
+                    "metadata-only backfill should preserve date relations"
+                )
+
+            def update_page(self, page_id, properties):
+                updated.append((page_id, properties))
+
+        douban.notion_helper = BatchNotionHelper()
+        subjects = {
+            "mark": [
+                {
+                    "subject": {
+                        "title": "家庭收纳1000例",
+                        "url": link,
+                    },
+                    "create_time": "2026-01-01T12:00:00Z",
+                    "status": "mark",
+                    "tags": ["收纳", "生活"],
+                }
+            ],
+            "doing": [],
+            "done": [],
+        }
+        api_book = {
+            "书籍名": "家庭收纳1000例",
+            "副标题": "从动物到上帝",
+            "出版年份": "2006",
+            "作者": ["author:新作者"],
+            "出版社": ["新出版社"],
+            "海报": "https://img.example/new-cover.jpg",
+            "简介": "新简介",
+        }
+
+        with patch.object(
+            douban,
+            "fetch_subjects",
+            side_effect=lambda user, type_, status: subjects[status],
+        ), patch.object(
+            douban,
+            "parse_book_frodo_api",
+            return_value=api_book,
+        ) as parse_api, patch.object(
+            douban,
+            "parse_book",
+            side_effect=AssertionError("backfill should not fetch HTML page"),
+        ):
+            douban.insert_book()
+
+        parse_api.assert_called_once()
+        self.assertFalse(parse_api.call_args.kwargs["resolve_author"])
+        self.assertEqual(len(updated), 1)
+        page_id, properties = updated[0]
+        self.assertEqual(page_id, "page-book")
+        self.assertEqual(
+            properties["出版年份"], {"select": {"name": "2006"}}
+        )
+        self.assertEqual(
+            properties["副标题"]["rich_text"][0]["text"]["content"],
+            "从动物到上帝",
+        )
+        self.assertEqual(
+            properties["简介"]["rich_text"][0]["text"]["content"], "新简介"
+        )
+        self.assertEqual(
+            properties["分类"]["relation"],
+            [
+                {"id": "category:收纳"},
+                {"id": "category:生活"},
+            ],
+        )
+        for key in ("作者", "出版社", "海报", "ISBN", "状态", "日期"):
+            self.assertNotIn(key, properties)
+
+    def test_insert_book_backfills_notion_only_history_via_api(self):
+        link = "https://book.douban.com/subject/1799984/"
+        updated = []
+
+        class BatchNotionHelper(FakeNotionHelper):
+            def query_all(self, database_id):
+                return [make_existing_book_page(link, year=None)]
+
+            def update_page(self, page_id, properties):
+                updated.append((page_id, properties))
+
+        douban.notion_helper = BatchNotionHelper()
+        api_book = {
+            "书籍名": "家庭收纳1000例",
+            "出版年份": "2006",
+            "简介": "历史补全简介",
+        }
+        output = StringIO()
+        with patch.object(douban, "fetch_subjects", return_value=[]), patch.object(
+            douban,
+            "parse_book_frodo_api",
+            return_value=api_book,
+        ), patch.object(
+            douban,
+            "parse_book",
+            side_effect=AssertionError("history backfill should not fetch HTML"),
+        ), redirect_stdout(output):
+            douban.insert_book()
+
+        self.assertEqual(len(updated), 1)
+        page_id, properties = updated[0]
+        self.assertEqual(page_id, "page-book")
+        self.assertEqual(
+            properties["出版年份"], {"select": {"name": "2006"}}
+        )
+        self.assertEqual(
+            properties["简介"]["rich_text"][0]["text"]["content"],
+            "历史补全简介",
+        )
+        self.assertNotIn("作者", properties)
+        self.assertIn("其中历史补全 1 条", output.getvalue())
+
+    def test_insert_book_uses_api_and_supplements_new_book_from_page(self):
+        link = "https://book.douban.com/subject/25985021/"
+        created = []
+        date_relations = []
+
+        class BatchNotionHelper(FakeNotionHelper):
+            def query_all(self, database_id):
+                return []
+
+            def get_date_relation(self, properties, date):
+                date_relations.append(properties)
+
+            def create_page(self, parent, properties, icon):
+                created.append((parent, properties, icon))
+
+        douban.notion_helper = BatchNotionHelper()
+        subjects = {
+            "mark": [],
+            "doing": [],
+            "done": [
+                {
+                    "subject": {
+                        "title": "人类简史",
+                        "url": link,
+                        "type": "book",
+                        "pic": {"large": "https://img.example/subject.jpg"},
+                        "author": ["尤瓦尔·赫拉利"],
+                        "press": ["中信"],
+                        "intro": "主题简介",
+                        "year": "2014",
+                    },
+                    "create_time": "2026-01-01T12:00:00Z",
+                    "status": "done",
+                    "rating": {"value": 5},
+                    "comment": "好书",
+                    "tags": ["历史"],
+                }
+            ],
+        }
+        api_book = {
+            "书籍名": "人类简史",
+            "副标题": "从动物到上帝",
+            "出版年份": "2014",
+            "作者": ["author:尤瓦尔·赫拉利"],
+            "出版社": ["中信出版社"],
+            "海报": "https://img.example/api-cover.jpg",
+            "简介": "API 简介",
+        }
+        page_book = {
+            "书籍名": "人类简史",
+            "ISBN": "9787508647357",
+            "原作名": "Sapiens",
+            "出版社": ["HTML 出版社"],
+            "海报": "https://img.example/html-cover.jpg",
+        }
+
+        with patch.object(
+            douban,
+            "fetch_subjects",
+            side_effect=lambda user, type_, status: subjects[status],
+        ), patch.object(
+            douban,
+            "parse_book_frodo_api",
+            return_value=api_book,
+        ) as parse_api, patch.object(
+            douban,
+            "parse_book_api",
+            side_effect=AssertionError("frodo API should be used first"),
+        ), patch.object(
+            douban,
+            "parse_book",
+            return_value=page_book,
+        ) as parse_page:
+            douban.insert_book()
+
+        parse_api.assert_called_once()
+        parse_page.assert_called_once()
+        self.assertFalse(parse_page.call_args.kwargs["resolve_author"])
+        self.assertEqual(len(created), 1)
+        parent, properties, icon = created[0]
+        self.assertEqual(parent["database_id"], "book")
+        self.assertEqual(
+            properties["书籍名"]["title"][0]["text"]["content"], "人类简史"
+        )
+        self.assertEqual(
+            properties["副标题"]["rich_text"][0]["text"]["content"],
+            "从动物到上帝",
+        )
+        self.assertEqual(
+            properties["ISBN"]["rich_text"][0]["text"]["content"],
+            "9787508647357",
+        )
+        self.assertEqual(
+            properties["原作名"]["rich_text"][0]["text"]["content"],
+            "Sapiens",
+        )
+        self.assertEqual(
+            properties["出版年份"], {"select": {"name": "2014"}}
+        )
+        self.assertEqual(
+            properties["作者"]["relation"],
+            [{"id": "author:尤瓦尔·赫拉利"}],
+        )
+        self.assertEqual(
+            properties["出版社"]["multi_select"],
+            [{"name": "中信出版社"}],
+        )
+        self.assertEqual(
+            properties["海报"]["files"][0]["external"]["url"],
+            "https://img.example/api-cover.jpg",
+        )
+        self.assertEqual(
+            properties["简介"]["rich_text"][0]["text"]["content"],
+            "API 简介",
+        )
+        self.assertEqual(
+            properties["分类"]["relation"], [{"id": "category:历史"}]
+        )
+        self.assertEqual(properties["状态"], {"status": {"name": "读过"}})
+        self.assertEqual(
+            properties["评分"], {"select": {"name": douban.rating[5]}}
+        )
+        self.assertEqual(
+            properties["短评"]["rich_text"][0]["text"]["content"], "好书"
+        )
+        self.assertEqual(
+            icon,
+            {
+                "type": "external",
+                "external": {"url": "https://img.example/api-cover.jpg"},
+            },
+        )
+        self.assertEqual(len(date_relations), 1)
+
+    def test_insert_book_creates_new_book_when_page_is_blocked(self):
+        link = "https://book.douban.com/subject/1799984/"
+        created = []
+
+        class BatchNotionHelper(FakeNotionHelper):
+            def query_all(self, database_id):
+                return []
+
+            def get_date_relation(self, properties, date):
+                return None
+
+            def create_page(self, parent, properties, icon):
+                created.append((parent, properties, icon))
+
+        douban.notion_helper = BatchNotionHelper()
+        subjects = {
+            "mark": [
+                {
+                    "subject": {
+                        "title": "家庭收纳1000例",
+                        "url": link,
+                        "pic": {"large": "https://img.example/cover.jpg"},
+                    },
+                    "create_time": "2026-01-01T12:00:00Z",
+                    "status": "mark",
+                }
+            ],
+            "doing": [],
+            "done": [],
+        }
+        api_book = {
+            "书籍名": "家庭收纳1000例",
+            "出版年份": "2006",
+            "作者": ["author:作者甲"],
+            "出版社": ["出版社甲"],
+            "海报": "https://img.example/cover.jpg",
+        }
+        with patch.object(
+            douban,
+            "fetch_subjects",
+            side_effect=lambda user, type_, status: subjects[status],
+        ), patch.object(
+            douban,
+            "parse_book_frodo_api",
+            return_value=api_book,
+        ), patch.object(
+            douban,
+            "parse_book",
+            side_effect=ValueError("豆瓣读书页面缺少书名"),
+        ):
+            douban.insert_book()
+
+        self.assertEqual(len(created), 1)
+        _, properties, _ = created[0]
+        self.assertEqual(
+            properties["书籍名"]["title"][0]["text"]["content"],
+            "家庭收纳1000例",
+        )
+        self.assertEqual(
+            properties["出版年份"], {"select": {"name": "2006"}}
+        )
+        self.assertNotIn("ISBN", properties)
 
 
 if __name__ == "__main__":
